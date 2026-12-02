@@ -34,6 +34,12 @@ class ConsoleBusy(ConsoleError):
     client (EVE-NG web UI, another tool call) holding the exclusive session."""
 
 
+class ConsoleAuthError(ConsoleError):
+    """The device rejected the stored login. Never retried automatically:
+    FreeBSD/Junos login backoff grows with every failure, and a lockout
+    policy may be counting."""
+
+
 class _TelnetFilter:
     """Minimal telnet negotiation: strip IAC sequences from the byte stream
     and refuse every option (DO→WONT, WILL→DONT). Robust across chunk splits."""
@@ -193,57 +199,146 @@ class TelnetConsole:
                 return {"matched": True, "pattern": pattern, "output": buf[-8000:]}
 
 
-# ── tier 1: scrapli drivers ────────────────────────────────────────────────
+# ── login walk (every tier) ────────────────────────────────────────────────
 
-# Login-state walk for _ensure_logged_in. '(?<!Last )login:' avoids matching
-# a chunk that happens to end at Junos's "Last login: ..." banner line.
-_STATE_RX = (
-    r"((?<!Last )[Ll]ogin: ?$|[Pp]assword: ?$|:~ ?# $|% $|> $|# $)"
-)
+# '(?<!Last )login:' avoids matching a chunk that happens to end at Junos's
+# "Last login: ..." banner line. "User:" is ArubaOS, "Username:" Cisco/others.
+_LOGIN_RX = r"(?:(?<!Last )[Ll]ogin|[Uu]ser(?: ?[Nn]ame)?) ?: ?$"
+# First-login password change: FortiOS "New Password:" / "Confirm Password:",
+# Linux "New password:" / "Retype new password:", "Enter new password:".
+_NEW_PASS_RX = r"(?:[Nn]ew|[Cc]onfirm|[Rr]etype|[Rr]e-?enter|[Vv]erify)(?: new)? [Pp]assword ?: ?$"
+_PASS_RX = r"[Pp]assword ?: ?$"
+_JUNOS_SHELL_RX = r"(?::~ ?# |% )$"
+_PROMPT_RX = r"(?::~ ?# |% |> |# |\$ )$"
+_STATE_RX = rf"(?:{_LOGIN_RX}|{_PASS_RX}|{_PROMPT_RX})"
+
+
+def at_login_prompt(screen: str) -> bool:
+    """True when a console screen ends at a login, username or password
+    prompt (i.e. it is waiting for credentials, not a command)."""
+    return bool(re.search(rf"(?:{_LOGIN_RX}|{_PASS_RX})", screen))
+
+
+async def login_walk(
+    con: TelnetConsole,
+    *,
+    username: str,
+    password: str,
+    initial_password: str | None = None,
+    platform: str = "",
+    screen: str = "",
+    max_steps: int = 10,
+) -> dict:
+    """Bring an open console to an operational prompt, logging in with the
+    given credentials. ``screen`` is what the caller already read after
+    connecting (EVE's console proxy replays the current screen); if it
+    already shows a known state that is used, otherwise the console is
+    nudged with a newline.
+
+    Handles: login → password, a rejected ``password`` falling back once to
+    ``initial_password`` (factory login), the first-boot "New Password /
+    Confirm Password" prompts (answered with ``password``), and the Junos
+    root shell → cli step. Raises ConsoleAuthError on rejection; no message
+    or return value ever contains a password."""
+    secrets = sorted({s for s in (password, initial_password) if s}, key=len, reverse=True)
+
+    def scrub(text: str) -> str:
+        for s in secrets:
+            text = text.replace(s, "********")
+        return text
+
+    where = f"Console {con.host}:{con.port}"
+    out = screen if screen and re.search(_STATE_RX, screen) else ""
+    if not out:
+        await con.write("\r")
+
+    awaiting_verdict = False  # a password was submitted, no answer seen yet
+    use_initial = False
+    changed = False
+    for _ in range(max_steps):
+        if not out:
+            r = await con.expect(_STATE_RX, timeout=20)
+            if not r["matched"]:
+                raise ConsoleError(
+                    f"{where}: no recognizable prompt; tail: {scrub(r['output'][-200:])!r}"
+                )
+            out = r["output"]
+
+        if re.search(_NEW_PASS_RX, out):
+            if not password:
+                raise ConsoleAuthError(
+                    f"{where}: the device asks to set a new password, but no "
+                    "password is stored for this node"
+                )
+            await con.write(password + "\r")
+            changed = True
+            awaiting_verdict = False
+        elif re.search(_PASS_RX, out) or re.search(_LOGIN_RX, out):
+            if awaiting_verdict:  # prompted again after a password = rejected
+                fallback = initial_password is not None and initial_password != password
+                if fallback and not use_initial:
+                    use_initial = True
+                else:
+                    raise ConsoleAuthError(
+                        f"{where}: the stored login for {username!r} was rejected"
+                        + (" (and the factory login too)" if use_initial else "")
+                        + " — fix it in the console credentials file; not retrying"
+                    )
+                awaiting_verdict = False
+            if re.search(_PASS_RX, out):
+                await con.write(((initial_password if use_initial else password) or "") + "\r")
+                awaiting_verdict = True
+            else:
+                if not username:
+                    raise ConsoleError(
+                        f"{where}: the console shows a login prompt but no login "
+                        "is stored for this node — add one to the console "
+                        "credentials file (or set CONSOLE_USER/PASS)"
+                    )
+                await con.write(username + "\r")
+        elif re.search(_JUNOS_SHELL_RX, out) and platform.startswith("juniper_junos"):
+            await con.write("cli\r")  # root shell → operational cli
+        else:
+            return {
+                "logged_in": True,
+                "prompt": scrub(out[-200:]),
+                "password_changed": changed,
+                "used_initial_password": use_initial,
+            }
+        out = ""
+    raise ConsoleError(
+        f"{where}: login loop did not reach a prompt — tty left in an "
+        "unexpected mode"
+    )
+
+
+# ── tier 1: scrapli drivers ────────────────────────────────────────────────
 
 
 async def _ensure_logged_in(
-    host: str, port: int, username: str, password: str, platform: str
-) -> None:
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    platform: str,
+    initial_password: str | None = None,
+) -> dict:
     """Bring the console tty to an operational prompt before scrapli takes
     over. EVE-NG console sessions persist across telnet connections, and any
     login prompt was printed BEFORE we connected — scrapli's own telnet auth
     (which passively waits for a prompt) times out on a silent console. So:
-    nudge, walk the login/password states ourselves, and for Junos step from
-    the root shell into the cli."""
+    walk the login/password states ourselves, and for Junos step from the
+    root shell into the cli."""
     con = TelnetConsole(host, port)
     await con.open()
     try:
         # settle: some EVE console backends drop bytes written during proxy
         # attach; drain the replayed screen before nudging
-        await con.read(duration=0.4)
-        await con.write("\r")
-        for _ in range(6):  # bounded state walk
-            r = await con.expect(_STATE_RX, timeout=20)
-            if not r["matched"]:
-                raise ConsoleError(
-                    f"Console {host}:{port}: no recognizable prompt after nudge; "
-                    f"tail: {r['output'][-200:]!r}"
-                )
-            out = r["output"]
-            if re.search(r"(?<!Last )[Ll]ogin: ?$", out):
-                if not username:
-                    raise ConsoleError(
-                        "Console shows a login prompt but no credentials were "
-                        "given — pass username/password or set CONSOLE_USER/PASS"
-                    )
-                await con.write(username + "\r")
-                continue
-            if re.search(r"[Pp]assword: ?$", out):
-                await con.write((password or "") + "\r")
-                continue
-            if re.search(r"(:~ ?# |% )$", out) and platform == "juniper_junos":
-                await con.write("cli\r")  # root shell → operational cli
-                continue
-            return  # at an operational prompt
-        raise ConsoleError(
-            f"Console {host}:{port}: login loop did not reach a prompt — "
-            "wrong credentials, or tty left in an unexpected mode"
+        screen = await con.read(duration=0.4)
+        return await login_walk(
+            con, username=username, password=password,
+            initial_password=initial_password, platform=platform,
+            screen=screen,
         )
     finally:
         await con.close()
@@ -280,20 +375,24 @@ async def driver_run(
     username: str = "",
     password: str = "",
     timeout_ops: float = 60,
+    initial_password: str | None = None,
 ) -> dict:
     """Run operational commands and/or push config lines via a scrapli driver
     over the node's telnet console. Returns per-command results.
 
     One automatic retry: EVE's console proxy occasionally flakes on
     connect/first-read (seen under multi-node load), and the sessions are
-    stateless so a clean second attempt is safe."""
+    stateless so a clean second attempt is safe. A rejected login is never
+    retried."""
     last_error: ConsoleError | None = None
     for attempt in (1, 2):
         try:
             return await _driver_run_once(
                 platform, host, port, commands, configs, username, password,
-                timeout_ops,
+                timeout_ops, initial_password,
             )
+        except ConsoleAuthError:
+            raise
         except ConsoleError as e:
             last_error = e
             if attempt == 1:
@@ -310,8 +409,9 @@ async def _driver_run_once(
     username: str,
     password: str,
     timeout_ops: float,
+    initial_password: str | None = None,
 ) -> dict:
-    await _ensure_logged_in(host, port, username, password, platform)
+    await _ensure_logged_in(host, port, username, password, platform, initial_password)
     conn = _scrapli_conn(platform, host, port, timeout_ops)
     results: list[dict] = []
     try:

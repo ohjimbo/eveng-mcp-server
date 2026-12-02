@@ -12,6 +12,7 @@ from urllib.parse import quote
 import httpx
 
 from eveng_mcp.console import ConsoleError, driver_run
+from eveng_mcp.credentials import CredentialStore
 from eveng_mcp.inventory import build_inventory
 from eveng_mcp.tools._common import make_tool
 
@@ -21,6 +22,7 @@ SUMMARY = "Back up running node configs (via console) to a GitLab project"
 
 def register(mcp, cfg, client, platforms) -> None:
     tool = make_tool(mcp, cfg)
+    store = CredentialStore.for_config(cfg)
     gitlab_url = cfg.env("GITLAB_URL").rstrip("/")
     token = cfg.env("GITLAB_TOKEN")
     project = quote(cfg.env("GITLAB_BACKUP_PROJECT"), safe="")
@@ -41,16 +43,14 @@ def register(mcp, cfg, client, platforms) -> None:
         running tier-1 node, captures its config (platform show_config
         command), and commits everything as one commit under
         <lab-name>/configs/<node>.conf. Nodes without a driver or without a
-        show_config mapping are reported, not silently skipped.
+        show_config mapping are reported, not silently skipped. Each node
+        logs in with its own stored console login.
 
         Args:
             lab_path: one lab like '/MyLab.unl' (empty = ALL labs with
                 running nodes; slower).
-            username/password: console login (default: CONSOLE_USER/PASS env).
+            username/password: leave empty — stored logins are used.
         """
-        user = username or cfg.console_user
-        pwd = password or cfg.console_pass
-
         inv = await build_inventory(
             client, platforms, lab_path=lab_path or None, running_only=True
         )
@@ -70,16 +70,22 @@ def register(mcp, cfg, client, platforms) -> None:
                 skipped.append({"node": dev["name"], "lab": dev["lab_path"],
                                 "reason": "no telnet console"})
                 continue
+            cred = store.resolve(
+                lab_path=dev["lab_path"], node=dev["name"], template=dev["template"],
+                os_family=dev.get("os_family"), username=username, password=password,
+            )
             try:
                 result = await driver_run(
                     info.scrapli_platform,
                     dev["console"]["host"], dev["console"]["port"],
-                    commands=[info.show_config], username=user, password=pwd,
+                    commands=[info.show_config], username=cred.username,
+                    password=cred.password, initial_password=cred.initial_password,
                 )
                 out = result["results"][0]
                 if out.get("failed"):
+                    reason = f"command failed: {out.get('output', '')[:200]}"
                     skipped.append({"node": dev["name"], "lab": dev["lab_path"],
-                                    "reason": f"command failed: {out.get('output', '')[:200]}"})
+                                    "reason": store.redact(reason, (password,))})
                     continue
                 lab_name = dev["lab_path"].strip("/").removesuffix(".unl").replace("/", "_")
                 captured.append({
@@ -91,7 +97,7 @@ def register(mcp, cfg, client, platforms) -> None:
                 })
             except ConsoleError as e:
                 skipped.append({"node": dev["name"], "lab": dev["lab_path"],
-                                "reason": str(e)})
+                                "reason": store.redact(str(e), (password,))})
 
         if not captured:
             return {"committed": 0, "skipped": skipped,

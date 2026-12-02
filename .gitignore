@@ -9,3 +9,6 @@ venv/
 dist/
 build/
 *.bak
+# real console logins never live in the repo (see console_credentials.example.yaml)
+console_credentials.yaml
+secrets/

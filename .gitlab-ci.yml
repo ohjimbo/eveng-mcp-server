@@ -14,6 +14,10 @@ stages:
 variables:
   IMAGE_NAME: eveng-mcp
   CONTAINER_NAME: eveng-mcp
+  # Host directory holding console_credentials.yaml (lab console logins).
+  # It's a HOST path, so the bind mount works (unlike the runner checkout).
+  # Edit the file there; the server re-reads it on change, no redeploy.
+  SECRETS_DIR: /mnt/user/Docker/eveng-mcp/secrets
 
 test:
   stage: test
@@ -44,6 +48,7 @@ deploy:
         --restart unless-stopped \
         --network host \
         -v /var/run/docker.sock:/var/run/docker.sock \
+        -v $SECRETS_DIR:/run/secrets:ro \
         -e MCP_PORT=8090 \
         -e MCP_AUTH_TOKEN="${MCP_AUTH_TOKEN}" \
         -e EVENG_HOST="${EVENG_HOST}" \
@@ -53,6 +58,7 @@ deploy:
         -e EVENG_RAW_API="${EVENG_RAW_API}" \
         -e CONSOLE_USER="${CONSOLE_USER}" \
         -e CONSOLE_PASS="${CONSOLE_PASS}" \
+        -e CONSOLE_CREDENTIALS_YAML="${CONSOLE_CREDENTIALS_YAML}" \
         -e OIDC_CONFIG_URL="${OIDC_CONFIG_URL}" \
         -e OIDC_CLIENT_ID="${OIDC_CLIENT_ID}" \
         -e OIDC_CLIENT_SECRET="${OIDC_CLIENT_SECRET}" \

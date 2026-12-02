@@ -14,6 +14,10 @@
 #  Interface slot mapping: `naming` is the data-plane pattern with {n};
 #  `slot` says how n maps to an EVE-NG slot index ("n" or "n+1" — templates
 #  whose slot 0 is a management port use "n+1").
+#
+#  Console logins are NOT kept here — see console_credentials.example.yaml.
+#  The os_families names below are the keys that file's `os_families:`
+#  section matches on.
 # ═══════════════════════════════════════════════════════════════════════════
 
 defaults:
@@ -60,6 +64,15 @@ os_families:
     show_config: "show configuration commands"
     halt: "poweroff now"
     netbox_platform: vyos
+  fortios:
+    vendor: fortinet
+    # No scrapli driver for FortiOS — tier 2. console_login signs in with
+    # the stored login (and answers the first-boot "New Password:" prompt).
+    console:
+      prompts:
+        operational: '[#$] $'
+    show_config: "show"
+    netbox_platform: fortios
   linux:
     vendor: generic
     console:
@@ -68,7 +81,7 @@ os_families:
     halt: "poweroff"
 
 templates:
-  # ── Juniper ──────────────────────────────────────────────────────────────
+  # ── Juniper ─────────────────────────────────────────────────────────────────────
   vjunosrouter:
     os: junos
     interfaces: { naming: "ge-0/0/{n}", slot: "n+1", mgmt: fxp0 }
@@ -133,7 +146,7 @@ templates:
     boot_seconds: 300
     netbox_device_types: [QFX5100-48S]
 
-  # ── Arista ───────────────────────────────────────────────────────────────
+  # ── Arista ──────────────────────────────────────────────────────────────────────
   veos:
     os: eos
     interfaces: { naming: "Ethernet{n}", slot: "n", mgmt: Management1 }
@@ -144,7 +157,7 @@ templates:
     interfaces: { naming: "Ethernet{n}", slot: "n", mgmt: Management0 }
     boot_seconds: 60
 
-  # ── Cisco ────────────────────────────────────────────────────────────────
+  # ── Cisco ───────────────────────────────────────────────────────────────────────
   iol:
     os: ios
     eve_type: iol
@@ -169,7 +182,14 @@ templates:
     interfaces: { naming: "Ethernet1/{n}", slot: "n" }
     boot_seconds: 300
 
-  # ── Others ───────────────────────────────────────────────────────────────
+  # ── Fortinet ────────────────────────────────────────────────────────────────────
+  fortinet:
+    os: fortios
+    interfaces: { naming: "port{n}", slot: "n-1" }   # EVE eth0 = port1
+    boot_pattern: "login:"
+    boot_seconds: 180
+
+  # ── Others ──────────────────────────────────────────────────────────────────────
   srlinux:
     os: srlinux
     interfaces: { naming: "ethernet-1/{n}", slot: "n" }
@@ -202,3 +222,5 @@ prefixes:
   nxos: nxos
   srlinux: srlinux
   vyos: vyos
+  fortinet: fortios
+  fortigate: fortios
